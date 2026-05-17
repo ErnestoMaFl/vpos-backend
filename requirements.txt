@@ -1,0 +1,33 @@
+# ============================================
+# VPOS Backend — Dependencies
+# ============================================
+
+# --- Framework Core ---
+fastapi==0.129.1                # Python >=3.10
+uvicorn[standard]==0.47.0       # Python >=3.10
+python-multipart==0.0.28        # Para recibir audio blobs vía multipart, Python >=3.10
+websockets==15.0.1                # WebSocket nativo de FastAPI, Python >=3.10
+
+# --- Validation & Settings ---
+pydantic==2.13.4            # Python >=3.9
+pydantic-settings==2.14.1   # Carga .env con tipado estricto, Python >=3.10
+
+# --- Data Stores ---
+redis[hiredis]==7.1.0         # Cliente async Redis con parser C optimizado, Python >=3.10
+meilisearch-python-sdk==7.1.0  #Python >=3.10
+
+groq==1.0.0
+supabase==2.30.0
+
+# --- Auth ---
+PyJWT==2.12.1                       # Verificación de JWT de Supabase , Python >=3.10
+cryptography==48.0.0                # Para algoritmos RS256 del JWT
+                                        
+
+# --- Utilities ---
+orjson==3.11.6                # Serialización JSON ultrarrápida (FastAPI lo usa auto)
+python-dotenv==1.2.2           # Carga de .env en desarrollo local
+
+# --- Testing ---
+pytest==9.0.1
+pytest-asyncio==1.3.0

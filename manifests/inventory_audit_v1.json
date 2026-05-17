@@ -1,0 +1,79 @@
+{
+  "process_type": "auditoria_inventario",
+  "version": 1,
+  "description": "Escaneo rápido de pasillo por voz. Conteo físico vs teórico.",
+  
+  "states": [
+    {
+      "id": "SCANNING",
+      "label": "Escaneando",
+      "description": "Dictado continuo de productos y cantidades físicas.",
+      "is_initial": true,
+      "transitions": ["SCANNING", "REVIEW"],
+      "slots": {
+        "required": ["product_id", "physical_count"],
+        "optional": []
+      },
+      "voice_commands": [],
+      "feedback": {
+        "on_enter": "Empieza a dictar",
+        "on_success": "Ok",
+        "on_error": "No entendí",
+        "beep": "short_confirm"
+      },
+      "rapid_mode": true
+    },
+    {
+      "id": "REVIEW",
+      "label": "Revisión",
+      "description": "Tabla de discrepancias con impacto contable.",
+      "transitions": ["APPLY", "SCANNING", "DISCARD"],
+      "slots": {},
+      "voice_commands": ["terminar", "finalizar", "listo"],
+      "feedback": {
+        "on_enter": "Revisando conteo. ¿Aplico los ajustes?"
+      }
+    },
+    {
+      "id": "APPLY",
+      "label": "Aplicar Ajustes",
+      "description": "Confirma y actualiza el stock en base de datos.",
+      "is_terminal": true,
+      "transitions": [],
+      "slots": {},
+      "voice_commands": ["aplicar", "confirmar", "sí"],
+      "feedback": {
+        "on_success": "Inventario actualizado",
+        "beep": "success"
+      }
+    },
+    {
+      "id": "DISCARD",
+      "label": "Descartar",
+      "description": "Descarta el conteo sin aplicar cambios.",
+      "is_terminal": true,
+      "transitions": [],
+      "slots": {},
+      "voice_commands": ["descartar", "cancelar", "no"],
+      "feedback": {
+        "on_success": "Conteo descartado"
+      }
+    }
+  ],
+  
+  "rules": {
+    "rapid_feedback_mode": true,
+    "tts_minimal": true,
+    "auto_resolve_exact_match": true,
+    "ambiguity_timeout_seconds": 8,
+    "cost_per_unit_fallback": 18.50
+  },
+  
+  "cancel_commands": ["cancelar todo", "salir"],
+  "pause_commands": ["pausar conteo"],
+  
+  "timeouts": {
+    "idle_warning_seconds": 60,
+    "idle_cancel_seconds": 180
+  }
+}

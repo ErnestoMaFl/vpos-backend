@@ -1,0 +1,88 @@
+{
+  "process_type": "venta",
+  "version": 1,
+  "description": "Flujo estándar de venta en mostrador con soporte de voz.",
+  
+  "states": [
+    {
+      "id": "ADDING_ITEMS",
+      "label": "Agregar Productos",
+      "description": "El cajero agrega productos al carrito por voz o toque.",
+      "is_initial": true,
+      "transitions": ["APPLY_DISCOUNT", "CHECKOUT", "ADDING_ITEMS"],
+      "slots": {
+        "required": ["product_id", "quantity"],
+        "optional": ["discount_id"]
+      },
+      "voice_commands": ["agrega", "dame", "ponle", "quiero", "más"],
+      "feedback": {
+        "on_enter": "¿Qué producto agrego?",
+        "on_success": "Agregado",
+        "on_error": "No encontré ese producto"
+      }
+    },
+    {
+      "id": "APPLY_DISCOUNT",
+      "label": "Descuento",
+      "description": "Aplicar descuento general o por producto.",
+      "transitions": ["CHECKOUT", "ADDING_ITEMS"],
+      "slots": {
+        "required": ["discount_type"],
+        "optional": ["discount_value", "target_product_id"]
+      },
+      "voice_commands": ["descuento", "rebaja", "promoción", "2x1"],
+      "feedback": {
+        "on_enter": "¿Qué descuento aplico?",
+        "on_success": "Descuento aplicado"
+      }
+    },
+    {
+      "id": "CHECKOUT",
+      "label": "Cobrar",
+      "description": "Selección de método de pago y captura de monto.",
+      "transitions": ["CONFIRM_PAYMENT", "ADDING_ITEMS"],
+      "slots": {
+        "required": ["payment_method"],
+        "optional": ["amount_tendered", "customer_id"]
+      },
+      "voice_commands": ["cobrar", "efectivo", "tarjeta", "transferencia"],
+      "feedback": {
+        "on_enter": "¿Cómo paga?",
+        "on_success": "Procesando pago"
+      }
+    },
+    {
+      "id": "CONFIRM_PAYMENT",
+      "label": "Confirmar",
+      "description": "Confirmación final y cierre de la transacción.",
+      "is_terminal": true,
+      "transitions": [],
+      "slots": {},
+      "voice_commands": ["confirmar", "listo", "sí"],
+      "feedback": {
+        "on_enter": "Confirma el pago",
+        "on_success": "¡Venta completada!",
+        "beep": "success"
+      }
+    }
+  ],
+  
+  "rules": {
+    "allow_credit": true,
+    "require_customer_for_credit": true,
+    "loyalty_step_before_checkout": false,
+    "auto_apply_active_discounts": true,
+    "allow_zero_stock_sale": false,
+    "tax_rate_override": null,
+    "max_items_per_sale": 100
+  },
+  
+  "cancel_commands": ["cancelar", "borrar todo", "anular"],
+  "pause_commands": ["pausar", "guardar", "espera"],
+  
+  "timeouts": {
+    "idle_warning_seconds": 120,
+    "idle_cancel_seconds": 300,
+    "ambiguity_timeout_seconds": 10
+  }
+}

@@ -1,0 +1,73 @@
+version: "3.9"
+
+services:
+  # ============================================
+  # VPOS Backend — FastAPI + Uvicorn
+  # ============================================
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: vpos-api
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - ./app:/code/app        # Hot-reload en desarrollo
+      - ./manifests:/code/manifests
+      - ./tests:/code/tests
+    depends_on:
+      redis:
+        condition: service_healthy
+      meilisearch:
+        condition: service_healthy
+    restart: unless-stopped
+    command: >
+      uvicorn app.main:app
+      --host 0.0.0.0
+      --port 8000
+      --reload
+      --log-level info
+
+  # ============================================
+  # Redis — Caché de sesiones y rate limiting
+  # ============================================
+  redis:
+    image: redis:7-alpine
+    container_name: vpos-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  # ============================================
+  # Meilisearch — Motor de búsqueda de productos
+  # ============================================
+  meilisearch:
+    image: getmeili/meilisearch:v1.12
+    container_name: vpos-meili
+    ports:
+      - "7700:7700"
+    environment:
+      - MEILI_MASTER_KEY=${MEILI_MASTER_KEY:-vpos_meili_dev_key_2024}
+      - MEILI_ENV=development
+      - MEILI_LOG_LEVEL=INFO
+    volumes:
+      - meili_data:/meili_data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:7700/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  redis_data:
+  meili_data:
