@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     supabase_url: str
     supabase_service_role_key: str
     supabase_jwt_secret: str
+    supabase_webhook_secret: str = "cSNgJWK9gA9Np06F2BGdaXc2PtsNhK9H8kbdLeh9NLgg5jpUno"
 
     # --- Redis ---
     redis_url: str = "redis://localhost:6379/0"
