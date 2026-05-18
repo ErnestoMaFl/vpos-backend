@@ -1,19 +1,25 @@
 """
 VPOS — Cliente Async de Meilisearch (v7.1.0)
 =============================================
-Implementa tipado estricto (Pydantic), búsqueda híbrida nativa
-y configuración de índices mediante MeilisearchSettings.
+Wrapper sobre el SDK oficial async.
+Métodos: gestión de índices por tienda, indexación, búsqueda híbrida,
+borrado, sinónimos y health check.
+
+Cada tienda tiene su propio índice: products_{store_id_short}
 """
 
+import logging
 import meilisearch_python_sdk as meili
 from meilisearch_python_sdk.models.search import Hybrid, SearchResults
 from meilisearch_python_sdk.models.settings import MeilisearchSettings
+from meilisearch_python_sdk.models.task import TaskInfo
 from app.config import Settings
-import logging
 
 logger = logging.getLogger("vpos.meilisearch")
 
-# Transformado al modelo estricto de Pydantic exigido por la v7.1.0
+
+# Configuración estricta del índice de productos.
+# Pydantic Settings de la v7.1.0 exige snake_case en todos los keys.
 PRODUCT_INDEX_SETTINGS = MeilisearchSettings(
     searchable_attributes=[
         "name",
@@ -55,13 +61,15 @@ PRODUCT_INDEX_SETTINGS = MeilisearchSettings(
     pagination={
         "max_total_hits": 100,
     },
+    # Embedder placeholder para búsqueda híbrida (vectores generados en el frontend).
     embedders={
         "default": {
             "source": "userProvided",
-            "dimensions": 384
+            "dimensions": 384,
         }
-    }
+    },
 )
+
 
 class MeiliClient:
     def __init__(self, settings: Settings) -> None:
@@ -89,30 +97,62 @@ class MeiliClient:
             raise RuntimeError("MeiliClient no inicializado. Llama connect() primero.")
         return self._client
 
+    # ============================================
+    # Gestión de índices
+    # ============================================
+
     def _index_uid(self, store_id: str) -> str:
-        """Genera el nombre del índice para una tienda."""
+        """Nombre del índice para una tienda dada (primeros 8 chars del UUID)."""
         short_id = store_id.replace("-", "")[:8]
         return f"products_{short_id}"
 
     async def ensure_index(self, store_id: str) -> None:
         """
-        Crea el índice (si no existe) y le inyecta tu configuración estricta.
-        Se debe llamar cuando se inicializa una nueva tienda.
+        Crea el índice si no existe y aplica MeilisearchSettings.
+        Idempotente: si el índice ya existe, solo actualiza settings.
         """
         uid = self._index_uid(store_id)
-        
         try:
-            # Crea el índice (Meilisearch lo ignora si ya existe)
             await self.client.create_index(uid=uid, primary_key="id")
-            
-            # Aplica todos los settings con el modelo oficial validado
-            index = self.client.index(uid)
-            await index.update_settings(PRODUCT_INDEX_SETTINGS)
-            
-            logger.info(f"Índice '{uid}' configurado correctamente con MeilisearchSettings")
         except Exception as e:
-            logger.error(f"Error configurando el índice '{uid}': {e}")
-            raise
+            # Si ya existe, Meilisearch retorna error 4xx; lo ignoramos.
+            logger.debug(f"Índice {uid} probablemente ya existe: {e}")
+
+        index = self.client.index(uid)
+        await index.update_settings(PRODUCT_INDEX_SETTINGS)
+        logger.info(f"Índice '{uid}' listo (settings aplicados)")
+
+    # ============================================
+    # Indexación de documentos
+    # ============================================
+
+    async def index_products(
+        self,
+        store_id: str,
+        documents: list[dict],
+    ) -> TaskInfo:
+        """
+        Indexa (upsert) una lista de documentos. La primary key es 'id'.
+        Meilisearch sustituye documentos completos con el mismo id.
+        """
+        uid = self._index_uid(store_id)
+        index = self.client.index(uid)
+        task = await index.add_documents(documents)
+        logger.debug(
+            f"{len(documents)} docs enviados a '{uid}' (task: {task.task_uid})"
+        )
+        return task
+
+    async def delete_product(self, store_id: str, product_id: str) -> TaskInfo:
+        """Elimina un documento del índice por id."""
+        uid = self._index_uid(store_id)
+        index = self.client.index(uid)
+        task = await index.delete_document(product_id)
+        return task
+
+    # ============================================
+    # Búsqueda
+    # ============================================
 
     async def search(
         self,
@@ -122,7 +162,15 @@ class MeiliClient:
         vector: list[float] | None = None,
         limit: int = 5,
         filter_str: str | None = None,
+        semantic_ratio: float = 0.5,
     ) -> SearchResults:
+        """
+        Búsqueda en el índice de la tienda.
+
+        - Si solo se pasa query: keyword search (típico fast-path por voz).
+        - Si se pasa vector + query: hybrid search (mezcla keyword + semántico).
+        - Si solo vector: semantic-only (raro pero soportado).
+        """
         uid = self._index_uid(store_id)
         index = self.client.index(uid)
 
@@ -130,21 +178,43 @@ class MeiliClient:
         if filter_str:
             base_filter = f"{base_filter} AND {filter_str}"
 
-        # Configuración de búsqueda asíncrona estricta 7.x
-        search_kwargs = {
+        search_kwargs: dict = {
             "limit": limit,
             "filter": base_filter,
             "show_ranking_score": True,
         }
 
-        # Magia Híbrida tipada: Se instancia la clase Hybrid en snake_case
         if vector:
-            search_kwargs["hybrid"] = Hybrid(semantic_ratio=0.7, embedder="default")
+            search_kwargs["hybrid"] = Hybrid(
+                semantic_ratio=semantic_ratio,
+                embedder="default",
+            )
             search_kwargs["vector"] = vector
 
-        # Ejecución
-        results = await index.search(query, **search_kwargs)
-        return results
+        return await index.search(query, **search_kwargs)
+
+    # ============================================
+    # Sinónimos
+    # ============================================
+
+    async def update_synonyms(
+        self,
+        store_id: str,
+        synonyms: dict[str, list[str]],
+    ) -> TaskInfo:
+        """
+        Actualiza el mapa de sinónimos del índice.
+        Ejemplo: {"coca": ["coca cola", "coquita"], "papas": ["sabritas"]}
+        """
+        uid = self._index_uid(store_id)
+        index = self.client.index(uid)
+        task = await index.update_synonyms(synonyms)
+        logger.info(f"Sinónimos actualizados en '{uid}' ({len(synonyms)} grupos)")
+        return task
+
+    # ============================================
+    # Health
+    # ============================================
 
     async def health_check(self) -> bool:
         try:
