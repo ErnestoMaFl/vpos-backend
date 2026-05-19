@@ -32,6 +32,9 @@ from pydantic import ValidationError
 from app.core.groq_client import GroqClient
 from app.core.redis_client import RedisClient
 from app.core.supabase_client import SupabaseClient
+from app.services.catalog_enrichment_service import CatalogEnrichmentService
+from app.services.schema_retriever_service import SchemaRetrieverService, RetrievedContext
+
 from app.models.analytics_schemas import (
     AnalyticsQueryResponse,
     NarrativeResult,
@@ -40,72 +43,11 @@ from app.models.analytics_schemas import (
 
 logger = logging.getLogger("vpos.analytics")
 
-CACHE_TTL_SECONDS = 300
+CACHE_TTL_LIVE = 45        # 45s para métricas "ahora/hoy" — refresca casi en vivo
+CACHE_TTL_RECENT = 600     # 10 min para "esta semana/mes" — datos parcialmente vivos  
+CACHE_TTL_HISTORICAL = 3600  # 1 hora para "ayer/mes pasado/etc" — datos estables
+
 MAX_ROWS_FOR_NARRATION = 50  # Si hay más, truncamos antes de pasar al LLM 2
-
-
-# ============================================
-# Schema curado que se le pasa al LLM
-# ============================================
-SCHEMA_DOCUMENTATION = """
-Tablas disponibles (todas filtradas automáticamente por tienda):
-
-analytics_sales (ventas)
-- id: UUID
-- sale_number: TEXT
-- status: TEXT ('en_progreso','completada','cancelada','reembolsada','a_crédito')
-- subtotal, discount_amount, tax_amount, total, amount_tendered, change_due: NUMERIC
-- customer_id: UUID (puede ser NULL)
-- cashier_user_id: UUID
-- created_at: TIMESTAMPTZ (cuándo se inició la venta)
-- completed_at: TIMESTAMPTZ (cuándo se cobró; NULL si no completada)
-- sale_date: DATE (día en TZ Mexico_City; usar esto para agrupar por día)
-- sale_hour: INT (0-23, hora en TZ Mexico_City)
-
-analytics_sale_items (líneas de venta)
-- id, sale_id, product_id: UUID
-- product_name: TEXT
-- unit_price, unit_cost: NUMERIC (precios congelados al momento de la venta)
-- quantity: NUMERIC
-- subtotal, discount_amount, tax_amount: NUMERIC
-- gross_margin: NUMERIC (precalculado: (unit_price - unit_cost) * quantity)
-- line_number: INT
-- created_at: TIMESTAMPTZ
-
-analytics_products (catálogo)
-- id, category_id: UUID
-- name, brand, sku, unit_of_measure: TEXT
-- price_sale, price_cost: NUMERIC (precios ACTUALES, no históricos)
-- stock_quantity, stock_min_alert: NUMERIC
-- is_active: BOOLEAN
-
-analytics_inventory_operations (movimientos de inventario)
-- id, product_id: UUID
-- operation_type: TEXT ('deducción_venta','auditoría_voz','ajuste_manual',
-                       'merma','devolución','recepción_oc','transferencia_entrada',
-                       'transferencia_salida')
-- quantity_before, quantity_delta, quantity_after: NUMERIC
-- unit_cost_at_time: NUMERIC
-- created_at: TIMESTAMPTZ
-
-REGLAS OBLIGATORIAS para tu SQL:
-1. SIEMPRE incluir "store_id = '<UUID>'" en la cláusula WHERE.
-2. SIEMPRE incluir un LIMIT explícito (ej: LIMIT 10 para tops, LIMIT 100 para detalles).
-3. Para "hoy" usa: sale_date = CURRENT_DATE
-4. Para "esta semana" usa: sale_date >= date_trunc('week', CURRENT_DATE)::date
-5. Para "este mes" usa: sale_date >= date_trunc('month', CURRENT_DATE)::date
-6. Para ventas válidas filtra por: status = 'completada'
-7. Únete entre tablas usando los IDs correspondientes.
-8. Usa ORDER BY para resultados ordenados (DESC para tops).
-9. Usa GROUP BY cuando agregues (SUM, COUNT, AVG).
-10. NUNCA uses subqueries con SELECT *.
-11. NUNCA termines el SQL con punto y coma (;). El query debe ser una sola sentencia sin terminador.
-12. NUNCA escribas múltiples statements separados por ;. Solo un SELECT por respuesta.
-
-Si la pregunta no puede responderse con estas tablas, escribe:
-SELECT 'NO_APLICA' AS reason LIMIT 1
-""".strip()
-
 
 # ============================================
 # Validador defensivo de SQL (frontend del backend)
@@ -178,6 +120,9 @@ class AnalyticsService:
         self.groq = groq
         self.redis = redis
         self.db = db
+        # Nuevos servicios para RAG
+        self.enrichment = CatalogEnrichmentService(db=db)
+        self.retriever = SchemaRetrieverService(db=db, enrichment=self.enrichment)
 
     # ---------------------------------------
     # Cache
@@ -202,25 +147,37 @@ class AnalyticsService:
             return None
 
     async def _set_cached(
-        self, key: str, response: AnalyticsQueryResponse
+        self, 
+        key: str, 
+        response: AnalyticsQueryResponse,
+        question: str,
     ) -> None:
-        # Serializamos sin el flag cached (siempre lo ponemos en True al leer)
+        """
+        Cachea la respuesta con TTL derivado de la pregunta.
+        
+        Heurística simple basada en palabras clave en español:
+        - "hoy", "ahora", "actual" → TTL corto (datos del día actual cambian)
+        - "ayer", "semana pasada", "mes pasado" → TTL largo (históricos estables)
+        - Sin pista temporal → TTL medio
+        """
         payload = response.model_dump()
         payload.pop("cached", None)
-        await self.redis.set(key, json.dumps(payload), ttl_seconds=CACHE_TTL_SECONDS)
+        
+        ttl = self._derive_ttl(question)
+        await self.redis.set(key, json.dumps(payload), ttl_seconds=ttl)
+        
+        logger.debug(f"Cache SET con TTL={ttl}s para '{question[:50]}'")
 
     # ---------------------------------------
     # Pipeline público
     # ---------------------------------------
+    
+    # MODIFICAR el método answer para que use el feedback loop:
     async def answer(
         self, *, question: str, store_id: str, quick: bool = False
     ) -> AnalyticsQueryResponse:
-        """
-        Punto de entrada único. Resuelve pregunta → respuesta narrada.
-        """
         t0 = time.perf_counter()
 
-        # 1. Cache lookup
         cache_key = self._cache_key(store_id, question, quick)
         cached = await self._get_cached(cache_key)
         if cached:
@@ -228,9 +185,10 @@ class AnalyticsService:
             logger.info(f"Analytics cache HIT: '{question}'")
             return cached
 
-        # 2. Generar SQL
+        # 2. Generar SQL (con RAG)
+        retrieved_ids: list[str] = []
         try:
-            sql_gen = await self._generate_sql(question, store_id, quick)
+            sql_gen, retrieved_ids = await self._generate_sql(question, store_id, quick)
         except Exception as e:
             logger.error(f"SQL generation falló: {e}")
             return AnalyticsQueryResponse(
@@ -243,7 +201,7 @@ class AnalyticsService:
                 latency_ms=int((time.perf_counter() - t0) * 1000),
             )
 
-        # Caso especial: el modelo dijo que no aplica
+        # 3. Caso especial NO_APLICA
         if "NO_APLICA" in sql_gen.sql.upper():
             response = AnalyticsQueryResponse(
                 narrative=(
@@ -254,10 +212,10 @@ class AnalyticsService:
                 variant="text",
                 latency_ms=int((time.perf_counter() - t0) * 1000),
             )
-            await self._set_cached(cache_key, response)
+            await self._set_cached(cache_key, response, question=question)
             return response
 
-        # 3. Validar SQL localmente
+        # 4. Validar SQL localmente
         is_valid, reason = validate_sql_locally(sql_gen.sql)
         if not is_valid:
             logger.warning(f"SQL rechazado localmente: {reason} | sql={sql_gen.sql}")
@@ -270,7 +228,7 @@ class AnalyticsService:
                 latency_ms=int((time.perf_counter() - t0) * 1000),
             )
 
-        # 4. Ejecutar contra el sandbox
+        # 5. Ejecutar
         try:
             execution_result = await self._execute_sql(sql_gen.sql, store_id)
         except APIError as e:
@@ -287,7 +245,7 @@ class AnalyticsService:
         rows = execution_result.get("rows", []) or []
         row_count = execution_result.get("row_count", 0) or 0
 
-        # 5. Narrar los resultados
+        # 6. Narrar
         narrative_result = await self._narrate(
             question=question,
             rows=rows,
@@ -296,18 +254,39 @@ class AnalyticsService:
             quick=quick,
         )
 
-        # 6. Empaquetar respuesta
+        # 7. Empaquetar respuesta
         response = AnalyticsQueryResponse(
             narrative=narrative_result.narrative,
             variant=narrative_result.variant,
             payload=narrative_result.payload,
-            sql_generated=sql_gen.sql,  # útil en dev; en prod podemos ocultarlo
+            sql_generated=sql_gen.sql,
             row_count=row_count,
             cached=False,
             latency_ms=int((time.perf_counter() - t0) * 1000),
         )
 
-        await self._set_cached(cache_key, response)
+        await self._set_cached(cache_key, response, question=question)
+
+        # 8. FEEDBACK LOOP: si la respuesta fue exitosa, guardamos golden_example.
+        # Condiciones para considerar "exitosa":
+        #   - row_count > 0 (la query devolvió datos)
+        #   - narrativa no es genérica (variant != text con narrativa de fallback)
+        #   - no es repetida (el upsert lo maneja idempotente)
+        if (
+            row_count > 0
+            and narrative_result.variant in ("table", "bar-chart", "text")
+            and len(narrative_result.narrative) > 20
+        ):
+            # Fire and forget: si falla, no afecta la respuesta al usuario
+            try:
+                await self._record_golden_example(
+                    store_id=store_id,
+                    question=question,
+                    sql=sql_gen.sql,
+                )
+            except Exception as e:
+                logger.debug(f"Golden example save falló (no crítico): {e}")
+
         logger.info(
             f"Analytics OK: '{question}' → {response.variant} "
             f"({row_count} rows, {response.latency_ms}ms)"
@@ -319,20 +298,21 @@ class AnalyticsService:
     # ---------------------------------------
     async def _generate_sql(
         self, question: str, store_id: str, quick: bool
-    ) -> SqlGenerationResult:
-        system_prompt = f"""Eres un experto en SQL para PostgreSQL. Generas queries SELECT que responden preguntas de negocio para un punto de venta en México.
+    ) -> tuple[SqlGenerationResult, list[str]]:
+        """
+        Genera SQL usando schema RAG en lugar de prompt hardcodeado.
+        Retorna (resultado, ids_de_entradas_recuperadas) para telemetría.
+        """
+        # 1. Recuperar schema relevante del catálogo semántico
+        context = await self.retriever.retrieve(question=question, store_id=store_id)
 
-{SCHEMA_DOCUMENTATION}
+        # 2. Construir prompts: el prefijo es ESTÁTICO (cacheable por Groq)
+        # y el sufijo es DINÁMICO (cambia con la pregunta).
+        # Esto maximiza cache hits en Groq.
+        system_prefix = self._build_cacheable_prefix(store_id)
+        system_suffix = self._build_dynamic_suffix(context, quick)
 
-El store_id del usuario actual es: '{store_id}'
-
-{"MODO RÁPIDO: la respuesta se mostrará en un modal pequeño. Prefiere queries que devuelvan POCOS resultados (1-5 filas) y métricas únicas." if quick else ""}
-
-NUNCA generes INSERT, UPDATE, DELETE, DROP ni ningún otro tipo de query que modifique datos. Solo SELECT.
-
-Si la pregunta es ambigua, ruidosa o no relacionada con negocio, responde con:
-SELECT 'NO_APLICA' AS reason LIMIT 1
-"""
+        system_prompt = system_prefix + "\n\n" + system_suffix
 
         json_schema = {
             "type": "object",
@@ -372,8 +352,11 @@ SELECT 'NO_APLICA' AS reason LIMIT 1
                 f"LLM generation failed: {response.get('error', 'no content')}"
             )
 
+        # 3. Telemetría: marcar las entradas como usadas
+        await self.retriever.register_usage(context.entry_ids)
+
         data = json.loads(response["content"])
-        return SqlGenerationResult.model_validate(data)
+        return SqlGenerationResult.model_validate(data), context.entry_ids
 
     # ---------------------------------------
     # Paso 2: ejecutar SQL contra el sandbox
@@ -454,7 +437,9 @@ con la pregunta, di "No tengo información clara sobre eso" y deja payload=null,
                 },
                 "payload": {
                     "anyOf": [
+                        # Opción 1: text → null literal
                         {"type": "null"},
+                        # Opción 2: table → headers + rows, ambos obligatorios
                         {
                             "type": "object",
                             "properties": {
@@ -466,6 +451,14 @@ con la pregunta, di "No tengo información clara sobre eso" y deja payload=null,
                                     "type": "array",
                                     "items": {"type": "array"},
                                 },
+                            },
+                            "required": ["headers", "rows"],
+                            "additionalProperties": False,
+                        },
+                        # Opción 3: bar-chart → labels + values + accent, todos obligatorios
+                        {
+                            "type": "object",
+                            "properties": {
                                 "labels": {
                                     "type": "array",
                                     "items": {"type": "string"},
@@ -479,6 +472,7 @@ con la pregunta, di "No tengo información clara sobre eso" y deja payload=null,
                                     "enum": ["sage", "navy", "plum"],
                                 },
                             },
+                            "required": ["labels", "values", "accent"],
                             "additionalProperties": False,
                         },
                     ]
@@ -487,6 +481,7 @@ con la pregunta, di "No tengo información clara sobre eso" y deja payload=null,
             "required": ["narrative", "variant", "payload"],
             "additionalProperties": False,
         }
+
 
         user_content = (
             f"Pregunta original: {question}\n"
@@ -566,3 +561,134 @@ con la pregunta, di "No tengo información clara sobre eso" y deja payload=null,
             variant="table",
             payload={"headers": headers, "rows": table_rows},
         )
+
+    def _build_cacheable_prefix(self, store_id: str) -> str:
+        """
+        Prefijo ESTÁTICO del system prompt. Tras la primera llamada Groq lo cachea
+        y todas las siguientes pagan 50% menos por estos tokens.
+
+        Reglas importantes:
+        - No incluir nada que cambie entre requests (timestamp, pregunta, schema retrieved)
+        - El store_id es estable por sesión de usuario, así que lo incluimos aquí
+        - Las reglas de seguridad y formato no cambian, perfecto para cachear
+        """
+        return f"""Eres un experto en SQL para PostgreSQL. Generas queries SELECT que responden preguntas de negocio para un punto de venta en México.
+
+El store_id del usuario actual es: '{store_id}'
+
+REGLAS OBLIGATORIAS para tu SQL:
+1. SIEMPRE incluir "store_id = '{store_id}'" en la cláusula WHERE.
+2. SIEMPRE incluir un LIMIT explícito (ej: LIMIT 10 para tops, LIMIT 100 para detalles).
+3. Para "hoy" usa: sale_date = CURRENT_DATE
+4. Para "esta semana" usa: sale_date >= date_trunc('week', CURRENT_DATE)::date
+5. Para "este mes" usa: sale_date >= date_trunc('month', CURRENT_DATE)::date
+6. Para ventas válidas filtra por: status = 'completada'
+7. Únete entre tablas usando los IDs correspondientes.
+8. Usa ORDER BY para resultados ordenados (DESC para tops).
+9. Usa GROUP BY cuando agregues (SUM, COUNT, AVG).
+10. NUNCA uses subqueries con SELECT *.
+11. NUNCA termines el SQL con punto y coma (;). Una sola sentencia sin terminador.
+12. NUNCA escribas múltiples statements. Solo un SELECT por respuesta.
+
+NUNCA generes INSERT, UPDATE, DELETE, DROP ni ningún otro tipo de query que modifique datos.
+
+Si la pregunta es ambigua, ruidosa, o no relacionada con negocio, responde:
+SELECT 'NO_APLICA' AS reason LIMIT 1
+
+Solo puedes usar las tablas que se te describan abajo. NO uses ninguna otra tabla.
+"""
+
+
+    def _build_dynamic_suffix(self, context: RetrievedContext, quick: bool) -> str:
+        """
+        Sufijo DINÁMICO que varía por pregunta. No es cacheable.
+        Contiene solo el schema retrieved + pista de modo rápido.
+        """
+        parts = []
+
+        quick_note = (
+            "MODO RÁPIDO: la respuesta se mostrará en un modal pequeño. "
+            "Prefiere queries que devuelvan POCOS resultados (1-5 filas) y métricas únicas."
+            if quick else ""
+        )
+        if quick_note:
+            parts.append(quick_note)
+
+        retrieved = context.to_prompt_section()
+        if retrieved:
+            parts.append(retrieved)
+        else:
+            # Fallback ultra defensivo: si el retriever no devolvió nada,
+            # damos una pista mínima para que el LLM no alucine tablas.
+            parts.append(
+                "=== CONTEXTO MÍNIMO ===\n"
+                "Tablas disponibles: analytics_sales, analytics_sale_items, "
+                "analytics_products, analytics_inventory_operations. "
+                "Si no encuentras cómo responder, devuelve "
+                "SELECT 'NO_APLICA' AS reason LIMIT 1."
+            )
+
+        return "\n\n".join(parts)
+
+
+    # AÑADIR el método del feedback loop:
+    async def _record_golden_example(
+        self,
+        *,
+        store_id: str,
+        question: str,
+        sql: str,
+    ) -> None:
+        """
+        Inserta o actualiza un golden_example en el catálogo.
+        Si es una pregunta nueva, se crea con embedding pending.
+        Si ya existe, incrementa usage_count y quality_score.
+
+        Inmediatamente después, genera el embedding para que sea
+        recuperable en la próxima query similar.
+        """
+        try:
+            # 1. Upsert via RPC
+            entry_id = await self.db.rpc(
+                "vpos_catalog_upsert_golden",
+                {
+                    "p_store_id": store_id,
+                    "p_question": question,
+                    "p_sql": sql,
+                    "p_quality": 0.7,  # auto-aprendido, medio-alto
+                },
+            )
+
+            if not entry_id:
+                return
+
+            # 2. Generar embedding inmediato para que sea recuperable
+            await self.enrichment.enrich_single(str(entry_id))
+            logger.info(f"Golden example registrado: '{question[:60]}...'")
+        except Exception as e:
+            logger.debug(f"_record_golden_example falló: {e}")
+    
+    def _derive_ttl(self, question: str) -> int:
+        """Decide el TTL de cache basado en pistas temporales en la pregunta."""
+        q = question.lower()
+        
+        # Pistas de "vivo / día actual"
+        LIVE_HINTS = (
+            "hoy", "ahora", "actual", "en este momento", "del día",
+            "llevo", "voy", "actualmente",
+        )
+        if any(hint in q for hint in LIVE_HINTS):
+            return CACHE_TTL_LIVE
+        
+        # Pistas de "histórico estable"
+        HISTORICAL_HINTS = (
+            "ayer", "anteayer", "semana pasada", "mes pasado", "año pasado",
+            "el lunes", "el martes", "el miércoles", "el jueves",
+            "el viernes", "el sábado", "el domingo",
+            "hace un mes", "hace una semana", "el mes",
+        )
+        if any(hint in q for hint in HISTORICAL_HINTS):
+            return CACHE_TTL_HISTORICAL
+        
+        # Por defecto: TTL medio (cubre "esta semana", "este mes", "top X" sin fecha)
+        return CACHE_TTL_RECENT
