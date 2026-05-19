@@ -128,16 +128,25 @@ class SupabaseClient:
             logger.error(f"Error DELETE en tabla {table}: {e.message}")
             raise
 
+    # Reemplaza el bloque except APIError en el método rpc:
     async def rpc(self, function_name: str, params: dict | None = None) -> dict | list:
-        """
-        Llama un Stored Procedure (RPC).
-        """
+        """Llama un Stored Procedure (RPC)."""
         try:
             query = self.client.rpc(function_name, params or {})
             response = await query.execute()
             return response.data
         except APIError as e:
-            logger.error(f"Error RPC '{function_name}': {e.message}")
+            # Errores de negocio esperados (P0001-P0008) se loggean como warning
+            sqlstate = getattr(e, "code", None) or ""
+            message = e.message or str(e)
+            is_business_error = (
+                sqlstate.startswith("P00") or
+                any(code in message for code in ("P0001", "P0002", "P0003", "P0004", "P0005", "P0006", "P0007", "P0008"))
+            )
+            if is_business_error:
+                logger.info(f"RPC '{function_name}' rechazado por regla de negocio: {message}")
+            else:
+                logger.error(f"Error RPC '{function_name}': {message}")
             raise
 
     async def health_check(self) -> bool:
