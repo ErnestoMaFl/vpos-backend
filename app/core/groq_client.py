@@ -227,10 +227,35 @@ class GroqClient:
                         m, "tpm", usage.total_tokens
                     )
 
-                logger.info(
-                    f"Chat OK: model={m}, latency={latency_ms}ms, "
-                    f"tokens={usage.total_tokens if usage else '?'}"
-                )
+                # ==================================================
+                # NUEVO: Cálculo y Log de Prompt Caching Ratio
+                # ==================================================
+                total_prompt_tokens = usage.prompt_tokens if usage else 0
+                total_tokens = usage.total_tokens if usage else 0
+                cached_tokens = 0
+
+                if usage:
+                    # Obtenemos los detalles de forma segura (el SDK devuelve objetos)
+                    details = getattr(usage, "prompt_tokens_details", None)
+                    if details:
+                        # Dependiendo de la versión del SDK, puede ser un dict o un objeto
+                        if isinstance(details, dict):
+                            cached_tokens = details.get("cached_tokens", 0)
+                        else:
+                            cached_tokens = getattr(details, "cached_tokens", 0)
+
+                if cached_tokens > 0 and total_prompt_tokens > 0:
+                    cache_ratio = (cached_tokens / total_prompt_tokens) * 100
+                    logger.info(
+                        f"Chat OK: model={m}, latency={latency_ms}ms, "
+                        f"tokens={total_tokens}, "
+                        f"cache={cached_tokens}/{total_prompt_tokens} ({cache_ratio:.0f}%)"
+                    )
+                else:
+                    logger.info(
+                        f"Chat OK: model={m}, latency={latency_ms}ms, "
+                        f"tokens={total_tokens}"
+                    )
 
                 return {
                     "content": choice.message.content,
