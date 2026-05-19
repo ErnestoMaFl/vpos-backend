@@ -95,6 +95,21 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # 5. Inyectar clientes en el sistema de dependencias
     set_clients(db=db, meili=meili, redis=redis, groq=groq)
 
+    # ----------------------------------------------------------------------
+    # 📌 NUEVO: Etapa 4.5.5 — Auto-enrichment al arranque
+    # Solo se ejecuta si Supabase se conectó con éxito ("supabase" no está en errors)
+    # ----------------------------------------------------------------------
+    if "supabase" not in errors:
+        try:
+            from app.services.catalog_enrichment_service import CatalogEnrichmentService
+            enrichment = CatalogEnrichmentService(db=db)
+            enriched = await enrichment.enrich_pending()
+            if enriched > 0:
+                logger.info(f"✓ Catálogo: {enriched} entradas enriquecidas al arranque")
+        except Exception as e:
+            logger.warning(f"⚠ Catalog enrichment startup falló (no crítico): {e}")
+    # ----------------------------------------------------------------------
+
     if errors:
         logger.warning(f"⚠ Servicios con error: {', '.join(errors)}")
         logger.warning("  El sistema opera en modo degradado.")
@@ -122,8 +137,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 # ============================================
 def create_app() -> FastAPI:
     """Crea y configura la instancia de FastAPI."""
-    # Intentamos cargar Settings para CORS y metadata.
-    # Si faltan env vars requeridas (ej: en tests), usamos defaults seguros.
     try:
         settings = Settings()
         cors_origins = settings.cors_origins

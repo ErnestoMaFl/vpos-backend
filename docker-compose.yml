@@ -17,6 +17,7 @@ services:
       - ./app:/code/app        # Hot-reload en desarrollo
       - ./manifests:/code/manifests
       - ./tests:/code/tests
+      #- hf_cache:/root/.cache/huggingface #Solo para script seed semantic catalog
     depends_on:
       redis:
         condition: service_healthy
@@ -71,3 +72,4 @@ services:
 volumes:
   redis_data:
   meili_data:
+  #hf_cache: Solo para script catalogo semantico
