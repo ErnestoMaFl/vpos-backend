@@ -59,3 +59,38 @@ def get_groq() -> GroqClient:
     if not _groq:
         raise RuntimeError("GroqClient no disponible")
     return _groq
+
+# ============================================
+# Factories de servicios (Fase 2)
+# ============================================
+
+from app.services.voice_transcription_service import TranscriptionService
+from app.services.ai_cleaner_service import AICleanerService
+from app.services.intent_router_service import IntentRouterService
+from app.services.search_service import SearchService
+from app.services.voice_pipeline_service import VoicePipelineService
+
+
+def get_transcription_service() -> TranscriptionService:
+    return TranscriptionService(groq=get_groq())
+
+
+def get_ai_cleaner_service() -> AICleanerService:
+    return AICleanerService(groq=get_groq())
+
+
+def get_intent_router_service() -> IntentRouterService:
+    return IntentRouterService(groq=get_groq(), redis=get_redis())
+
+
+def get_search_service() -> SearchService:
+    return SearchService(meili=get_meili(), db=get_db())
+
+
+def get_voice_pipeline_service() -> VoicePipelineService:
+    return VoicePipelineService(
+        transcription=get_transcription_service(),
+        ai_cleaner=get_ai_cleaner_service(),
+        intent_router=get_intent_router_service(),
+        search=get_search_service(),
+    )
