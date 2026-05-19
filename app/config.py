@@ -37,6 +37,8 @@ class Settings(BaseSettings):
     supabase_jwt_secret: str
     supabase_webhook_secret: str = "cSNgJWK9gA9Np06F2BGdaXc2PtsNhK9H8kbdLeh9NLgg5jpUno"
 
+    default_store_id: str = ""  # Fase 2: dev fallback; Fase 7: viene del JWT
+
     # --- Redis ---
     redis_url: str = "redis://localhost:6379/0"
 

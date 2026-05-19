@@ -86,7 +86,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.error(f"✗ Groq falló: {e}")
         errors.append("groq")
 
-    # 4. Inyectar clientes en el sistema de dependencias
+    # 4. Crear RateLimiter y conectarlo a Groq
+    from app.core.rate_limiter import RateLimiter
+    rate_limiter = RateLimiter(redis=redis)
+    groq.set_rate_limiter(rate_limiter)
+    logger.info("✓ RateLimiter conectado a GroqClient")
+
+    # 5. Inyectar clientes en el sistema de dependencias
     set_clients(db=db, meili=meili, redis=redis, groq=groq)
 
     if errors:

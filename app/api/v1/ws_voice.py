@@ -1,160 +1,240 @@
 """
-VPOS API — WebSocket de Voz
-==============================
-Endpoint WebSocket principal para comunicación bidireccional voz↔backend.
+VPOS API — WebSocket de Voz (Fase 2.4)
+==========================================
+WebSocket conectado al voice pipeline completo.
 
-Protocolo:
-  C2S (Client → Server):
-    - TEXT_COMMAND: Comando de texto (testing/fallback táctil)
-    - AUDIO_STREAM: Blob binario de audio
-    - INTERRUPT_SIGNAL: Cancelar TTS/procesamiento activo
+Protocolo C2S:
+- TEXT_COMMAND: {text: str, context?: str} → Pipeline con texto directo
+- AUDIO_START: {context?: str} → Inicia un nuevo turno de audio
+- AUDIO_CHUNK: bytes binarios → Acumula chunks del turno actual
+- AUDIO_END: {} → Finaliza turno, procesa y responde
+- INTERRUPT_SIGNAL: cancela procesamiento activo
+- PING: keep-alive
 
-  S2C (Server → Client):
-    - PARTIAL_TRANSCRIPT: Transcripción parcial en tiempo real
-    - CONTEXT_REFRESH: Actualización del carrito/estado visual
-    - COMMAND_RESULT: Resultado final de un comando procesado
-    - ERROR: Error con código y mensaje
+Protocolo S2C:
+- CONNECTED: handshake
+- COMMAND_RESULT: resultado del pipeline (VoicePipelineResult)
+- ERROR: error con code + message
+- PONG: respuesta a PING
 
-Fase 0: Solo echo de TEXT_COMMAND para validar la tubería.
+Nota: en esta fase el store_id viene del .env del cliente (VITE_STORE_ID).
+En Fase 7 se extrae del JWT del handshake.
 """
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from app.models.schemas import WSClientMessage, WSServerMessage
-import orjson
 import logging
+import os
 from datetime import datetime
+
+import orjson
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+
+from app.dependencies import get_voice_pipeline_service
+from app.models.schemas import WSClientMessage, WSServerMessage
 
 router = APIRouter()
 logger = logging.getLogger("vpos.ws")
 
-# Registro de conexiones activas (en producción usar Redis pub/sub)
-_active_connections: dict[str, WebSocket] = {}
+# Tamaño máximo por turno de audio (~5MB = ~5 minutos a 16kbps)
+MAX_AUDIO_BYTES = 5 * 1024 * 1024
 
 
 @router.websocket("/ws/voice")
 async def voice_websocket(websocket: WebSocket) -> None:
-    """
-    WebSocket principal de VPOS.
-    Cada sesión de usuario mantiene una conexión persistente.
-    """
     await websocket.accept()
-
-    # Generamos un ID temporal (en producción vendrá del JWT)
     connection_id = f"conn_{id(websocket)}"
-    _active_connections[connection_id] = websocket
-    logger.info(f"WebSocket conectado: {connection_id}")
+
+    # Buffer de audio del turno activo
+    audio_buffer: bytearray = bytearray()
+    audio_context: str | None = None
+    audio_in_progress: bool = False
+
+    # Store ID temporal (Fase 7: del JWT)
+    # En Fase 2 lo permitimos vía query param o usamos el default del backend.
+    store_id = websocket.query_params.get("store_id") or os.getenv(
+        "DEFAULT_STORE_ID", ""
+    )
+
+    logger.info(f"WS conectado: {connection_id} (store_id={store_id[:8]}...)")
+
+    # Bienvenida
+    welcome = WSServerMessage(
+        event="CONNECTED",
+        payload={
+            "connection_id": connection_id,
+            "protocol_version": "0.2.0",
+            "audio_enabled": True,
+        },
+    )
+    await websocket.send_text(orjson.dumps(welcome.model_dump()).decode())
+
+    pipeline = get_voice_pipeline_service()
 
     try:
-        # Enviamos mensaje de bienvenida
-        welcome = WSServerMessage(
-            event="CONNECTED",
-            payload={
-                "connection_id": connection_id,
-                "message": "VPOS WebSocket activo",
-                "protocol_version": "0.1.0",
-            },
-        )
-        await websocket.send_text(orjson.dumps(welcome.model_dump()).decode())
-
-        # Loop principal de mensajes
         while True:
-            raw = await websocket.receive_text()
+            # Recibimos genérico (texto o binario)
+            raw = await websocket.receive()
+
+            # Binario → chunk de audio
+            if "bytes" in raw and raw["bytes"]:
+                if not audio_in_progress:
+                    await _send_error(
+                        websocket,
+                        "AUDIO_WITHOUT_START",
+                        "Recibido audio sin AUDIO_START previo",
+                    )
+                    continue
+
+                if len(audio_buffer) + len(raw["bytes"]) > MAX_AUDIO_BYTES:
+                    await _send_error(
+                        websocket,
+                        "AUDIO_TOO_LARGE",
+                        f"Audio excede {MAX_AUDIO_BYTES} bytes",
+                    )
+                    audio_buffer.clear()
+                    audio_in_progress = False
+                    continue
+
+                audio_buffer.extend(raw["bytes"])
+                continue
+
+            # Texto → mensaje de control JSON
+            text = raw.get("text")
+            if not text:
+                continue
 
             try:
-                data = orjson.loads(raw)
+                data = orjson.loads(text)
                 message = WSClientMessage(**data)
             except Exception as e:
-                error_response = WSServerMessage(
-                    event="ERROR",
-                    payload={
-                        "code": "INVALID_MESSAGE",
-                        "message": f"Formato de mensaje inválido: {e}",
-                    },
-                )
-                await websocket.send_text(
-                    orjson.dumps(error_response.model_dump()).decode()
+                await _send_error(
+                    websocket, "INVALID_MESSAGE", f"Formato inválido: {e}"
                 )
                 continue
 
             # =============================================
-            # Router de eventos C2S
+            # Router de eventos
             # =============================================
-
             if message.event == "TEXT_COMMAND":
-                # FASE 0: Echo del comando.
-                # FASE 2+: Se enviará al voice_pipeline.
-                text = message.payload.get("text", "")
-                logger.info(f"[{connection_id}] TEXT_COMMAND: {text}")
+                user_text = message.payload.get("text", "")
+                context = message.payload.get("context")
+                effective_store = (
+                    message.payload.get("store_id") or store_id
+                )
+                if not user_text.strip():
+                    await _send_error(websocket, "EMPTY_TEXT", "Texto vacío")
+                    continue
+                if not effective_store:
+                    await _send_error(
+                        websocket, "MISSING_STORE_ID", "store_id no provisto"
+                    )
+                    continue
 
-                response = WSServerMessage(
-                    event="COMMAND_RESULT",
-                    payload={
-                        "original_text": text,
-                        "processed": True,
-                        "result": {
-                            "message": f"Echo: {text}",
-                            "intent": "ECHO",
-                        },
-                    },
-                )
-                await websocket.send_text(
-                    orjson.dumps(response.model_dump()).decode()
-                )
+                logger.info(f"[{connection_id}] TEXT_COMMAND: {user_text}")
+                try:
+                    result = await pipeline.process_text(
+                        text=user_text,
+                        store_id=effective_store,
+                        context=context,
+                    )
+                    await _send_result(websocket, result)
+                except Exception as e:
+                    logger.exception(f"Error en pipeline (text): {e}")
+                    await _send_error(websocket, "PIPELINE_ERROR", str(e))
 
-            elif message.event == "AUDIO_STREAM":
-                # FASE 2: Se procesará con Groq Whisper.
-                # Por ahora respondemos que no está implementado.
-                response = WSServerMessage(
-                    event="COMMAND_RESULT",
-                    payload={
-                        "processed": False,
-                        "result": {
-                            "message": "Audio processing not implemented yet (Phase 2)",
-                        },
-                    },
+            elif message.event == "AUDIO_START":
+                audio_buffer.clear()
+                audio_in_progress = True
+                audio_context = message.payload.get("context")
+                logger.debug(f"[{connection_id}] AUDIO_START")
+
+            elif message.event == "AUDIO_END":
+                if not audio_in_progress:
+                    await _send_error(
+                        websocket, "NO_AUDIO_TURN", "No hay turno de audio activo"
+                    )
+                    continue
+
+                effective_store = (
+                    message.payload.get("store_id") or store_id
                 )
-                await websocket.send_text(
-                    orjson.dumps(response.model_dump()).decode()
+                if not effective_store:
+                    await _send_error(
+                        websocket, "MISSING_STORE_ID", "store_id no provisto"
+                    )
+                    audio_buffer.clear()
+                    audio_in_progress = False
+                    continue
+
+                audio_bytes = bytes(audio_buffer)
+                audio_buffer.clear()
+                audio_in_progress = False
+
+                logger.info(
+                    f"[{connection_id}] AUDIO_END: {len(audio_bytes)} bytes"
                 )
+                try:
+                    result = await pipeline.process_audio(
+                        audio_bytes,
+                        store_id=effective_store,
+                        context=audio_context,
+                    )
+                    await _send_result(websocket, result)
+                except Exception as e:
+                    logger.exception(f"Error en pipeline (audio): {e}")
+                    await _send_error(websocket, "PIPELINE_ERROR", str(e))
 
             elif message.event == "INTERRUPT_SIGNAL":
-                logger.info(f"[{connection_id}] INTERRUPT recibido")
-                response = WSServerMessage(
+                audio_buffer.clear()
+                audio_in_progress = False
+                resp = WSServerMessage(
                     event="COMMAND_RESULT",
                     payload={
                         "processed": True,
                         "result": {"message": "Interrupt acknowledged"},
                     },
                 )
-                await websocket.send_text(
-                    orjson.dumps(response.model_dump()).decode()
-                )
+                await websocket.send_text(orjson.dumps(resp.model_dump()).decode())
 
             elif message.event == "PING":
-                # Keep-alive
-                response = WSServerMessage(
+                resp = WSServerMessage(
                     event="PONG",
                     payload={"server_time": datetime.now().isoformat()},
                 )
-                await websocket.send_text(
-                    orjson.dumps(response.model_dump()).decode()
-                )
+                await websocket.send_text(orjson.dumps(resp.model_dump()).decode())
 
             else:
-                response = WSServerMessage(
-                    event="ERROR",
-                    payload={
-                        "code": "UNKNOWN_EVENT",
-                        "message": f"Evento no reconocido: {message.event}",
-                    },
-                )
-                await websocket.send_text(
-                    orjson.dumps(response.model_dump()).decode()
+                await _send_error(
+                    websocket,
+                    "UNKNOWN_EVENT",
+                    f"Evento no reconocido: {message.event}",
                 )
 
     except WebSocketDisconnect:
-        logger.info(f"WebSocket desconectado: {connection_id}")
+        logger.info(f"WS desconectado: {connection_id}")
+    except RuntimeError as e:
+        # Starlette lanza RuntimeError cuando intentamos recv después de un disconnect.
+        # Esto pasa cuando el cliente cierra muy rápido (típico en React StrictMode).
+        if "disconnect" in str(e).lower():
+            logger.info(f"WS cerrado por cliente: {connection_id}")
+        else:
+            logger.error(f"Error fatal WS {connection_id}: {e}")
     except Exception as e:
-        logger.error(f"Error en WebSocket {connection_id}: {e}")
-    finally:
-        _active_connections.pop(connection_id, None)
+        logger.error(f"Error fatal WS {connection_id}: {e}")
+
+
+async def _send_error(websocket: WebSocket, code: str, message: str) -> None:
+    err = WSServerMessage(
+        event="ERROR",
+        payload={"code": code, "message": message},
+    )
+    await websocket.send_text(orjson.dumps(err.model_dump()).decode())
+
+
+async def _send_result(websocket: WebSocket, result) -> None:
+    """Envía un VoicePipelineResult como COMMAND_RESULT."""
+    payload = result.model_dump()
+    resp = WSServerMessage(
+        event="COMMAND_RESULT",
+        payload={"processed": True, "result": payload},
+    )
+    await websocket.send_text(orjson.dumps(resp.model_dump()).decode())
