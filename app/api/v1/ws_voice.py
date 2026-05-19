@@ -117,9 +117,9 @@ async def voice_websocket(websocket: WebSocket) -> None:
             if message.event == "TEXT_COMMAND":
                 user_text = message.payload.get("text", "")
                 context = message.payload.get("context")
-                effective_store = (
-                    message.payload.get("store_id") or store_id
-                )
+                effective_store = message.payload.get("store_id") or store_id
+                quick_mode = bool(message.payload.get("quick", False))
+
                 if not user_text.strip():
                     await _send_error(websocket, "EMPTY_TEXT", "Texto vacío")
                     continue
@@ -136,7 +136,31 @@ async def voice_websocket(websocket: WebSocket) -> None:
                         store_id=effective_store,
                         context=context,
                     )
-                    await _send_result(websocket, result)
+
+                    # NUEVO: si es BUSINESS_INTEL, enriquecer con analytics
+                    analytics_payload = None
+                    if result.detected_intent == "BUSINESS_INTEL":
+                        try:
+                            from app.dependencies import (
+                                get_groq as _gg,
+                                get_redis as _gr,
+                                get_db as _gd,
+                            )
+                            from app.services.analytics_service import AnalyticsService
+
+                            analytics = AnalyticsService(
+                                groq=_gg(), redis=_gr(), db=_gd()
+                            )
+                            analytics_result = await analytics.answer(
+                                question=user_text,
+                                store_id=effective_store,
+                                quick=quick_mode,
+                            )
+                            analytics_payload = analytics_result.model_dump()
+                        except Exception as e:
+                            logger.exception(f"Analytics fallback falló: {e}")
+
+                    await _send_result(websocket, result, analytics_payload)
                 except Exception as e:
                     logger.exception(f"Error en pipeline (text): {e}")
                     await _send_error(websocket, "PIPELINE_ERROR", str(e))
@@ -230,9 +254,15 @@ async def _send_error(websocket: WebSocket, code: str, message: str) -> None:
     await websocket.send_text(orjson.dumps(err.model_dump()).decode())
 
 
-async def _send_result(websocket: WebSocket, result) -> None:
+async def _send_result(
+    websocket: WebSocket,
+    result,
+    analytics: dict | None = None,
+) -> None:
     """Envía un VoicePipelineResult como COMMAND_RESULT."""
     payload = result.model_dump()
+    if analytics:
+        payload["analytics"] = analytics
     resp = WSServerMessage(
         event="COMMAND_RESULT",
         payload={"processed": True, "result": payload},
